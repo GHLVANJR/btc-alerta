@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """BTC Alerta - monitor gratuito do Bitcoin. Somente biblioteca padrao do Python, APIs publicas, sem chaves.
-Porta para stdlib: consenso.py (mediana multi-corretora), funding_oi.py (funding/OI) e a rotina de
-alerta de volatilidade (ATR 1h). So leitura, nunca envia ordens. Sai com codigo 1 quando ha alerta."""
+Mediana multi-corretora, funding/OI e volatilidade ATR 1h. So leitura, nunca envia ordens. Sai com codigo 1 quando ha alerta."""
 import json, os, statistics as st, sys, time, urllib.request
 
 # ---- limites (vindos do codigo existente; veja README) ----
 MOV_1H_PCT = 2.0         # (1) vela 1h fechada com |fechamento/abertura - 1| >= 2%
-ATR_RATIO = 1.8          # (1) ATR(3) 1h / media do TR das ultimas 24 velas 1h >= 1,8 (rotina volatilidade)
+ATR_RATIO = 1.8          # (1) ATR(3) 1h / media do TR das ultimas 24 velas 1h >= 1,8
 DESVIO_PCT = 0.25        # (2) corretora desviando > 0,25% da mediana (consenso.py LIM)
 FUNDING_EXTREMO = 0.03   # (3) |funding medio| > 0,03% por 8h (funding_oi.py EXTREMO)
 FUNDING_DIVERG = 0.02    # (3) maior - menor funding > 0,02 p.p. por 8h (funding_oi.py DIVERG)
