@@ -11,13 +11,26 @@ FUNDING_EXTREMO = 0.03   # (3) |funding medio| > 0,03% por 8h (funding_oi.py EXT
 FUNDING_DIVERG = 0.02    # (3) maior - menor funding > 0,02 p.p. por 8h (funding_oi.py DIVERG)
 MOV_24H_PCT = 5.0        # (4) BTC 24h >= +5% ou <= -5%
 # re-alerta: depois do tempo de espera, ou antes se o valor piorar 50% (mesma regra do radar.py)
-ESPERA_H = {"mov1h": 1, "atr": 3, "desvio": 2, "funding": 8, "diverg": 8, "mov24h": 24}
+ESPERA_H = {"mov1h": 1, "mov15m": 1, "atr": 3, "desvio": 2, "funding": 8, "diverg": 8, "mov24h": 24}
 PIORA = 1.5
 N_VELAS = 30
 PAUSA = 0.5
+LOOKBACK_PADRAO = 8 * 3600      # se ainda nao ha ultimo_run, olha as ultimas 8 h
+LOOKBACK_MAX = 26 * 3600        # teto (~maior atraso observado do cron do GitHub)
+KRAKEN_OHLC = "https://api.kraken.com/0/public/OHLC?pair={}&interval={}"
 AQUI = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(AQUI, "state.json")
 UA = "btc-alerta/1.0"
+
+
+def msg_http(url, e):
+    """Traduz 403/451 de Binance/Bybit no runner dos EUA para um aviso conhecido."""
+    code = getattr(e, "code", None)
+    host = url.split("/")[2] if "://" in url else url
+    if code in (403, 451) and any(s in host for s in ("binance", "bybit")):
+        return (f"HTTP {code}: bloqueio geografico conhecido no runner do GitHub (EUA) "
+                f"em {host}")
+    return f"{type(e).__name__}: {str(e)[:80]}"
 
 
 def get(url, tentativas=2, dados=None):
@@ -31,7 +44,7 @@ def get(url, tentativas=2, dados=None):
             with urllib.request.urlopen(urllib.request.Request(url, data=dados, headers=h), timeout=15) as r:
                 return json.load(r)
         except Exception as e:
-            err = e
+            err = Exception(msg_http(url, e))
             time.sleep(PAUSA * 2 * (i + 1))
     raise err
 
@@ -52,6 +65,38 @@ def notificar(texto):
     hook = os.environ.get("DISCORD_WEBHOOK_URL")
     if hook:
         post_json(hook, {"content": texto[:1900]})
+
+
+def desde_ultimo_run(state):
+    agora = int(time.time())
+    u = state.get("ultimo_run")
+    if not u:
+        return agora - LOOKBACK_PADRAO
+    return max(int(u), agora - LOOKBACK_MAX)
+
+
+def t_sec(t):
+    t = int(t)
+    return t // 1000 if t > 10_000_000_000 else t
+
+
+def kraken_ohlc(par, intervalo):
+    try:
+        d = get(KRAKEN_OHLC.format(par, intervalo))
+        return [c for k, c in d["result"].items() if k != "last"][0]
+    except Exception:
+        return None
+
+
+def extrema_desde(par, desde):
+    """Maxima e minima (vela aberta inclusa) nas velas 15m, ou 1h se 15m falhar."""
+    for intervalo in (15, 60):
+        velas = kraken_ohlc(par, intervalo) or []
+        pts = [c for c in velas if int(c[0]) >= desde]
+        if pts:
+            return (max(float(c[2]) for c in pts), min(float(c[3]) for c in pts),
+                    len(pts), intervalo)
+    return None, None, 0, None
 
 
 # ---------------- preco + velas 1h por corretora (porte do consenso.py) ----------------
@@ -201,17 +246,53 @@ def checar_volatilidade(c, state, alertas):
         print(f"  ERRO: poucas velas 1h de consenso ({len(v)})")
         return
     ult = v[-1]
-    hora = time.strftime("%d/%m %H:%M", time.localtime(ult["t"] / 1000))
+    hora = time.strftime("%d/%m %H:%M", time.localtime(t_sec(ult["t"])))
     mov = (ult["c"] / ult["o"] - 1) * 100
     trs = [tr(v[i], v[i - 1]) for i in range(1, len(v))]
     atr3, atr24 = st.mean(trs[-3:]), st.mean(trs[-24:])
     ratio = atr3 / atr24
     print(f"  Vela 1h fechada {hora} (hora local): {mov:+.2f}% | ATR3 {atr3:,.0f} / media TR 24h {atr24:,.0f}"
           f" = {ratio:.2f} (limites {MOV_1H_PCT}% / {ATR_RATIO})")
-    if abs(mov) >= MOV_1H_PCT and state.get("vela_mov1h") != ult["t"]:
-        state["vela_mov1h"] = ult["t"]
-        dedup(state, alertas, "mov1h", mov, f"BTC {mov:+.2f}% na vela de 1h das {hora} "
-              f"(O {ult['o']:,.0f} -> C {ult['c']:,.0f})")
+    desde = desde_ultimo_run(state)
+    vistos = set(state.get("velas_mov1h") or [])
+    if state.get("vela_mov1h"):
+        vistos.add(state["vela_mov1h"])
+    novos = []
+    for c in v:
+        if t_sec(c["t"]) < desde or c["t"] in vistos:
+            continue
+        m1 = (c["c"] / c["o"] - 1) * 100
+        if abs(m1) >= MOV_1H_PCT:
+            novos.append((m1, c))
+    if novos:
+        novos.sort(key=lambda x: abs(x[0]), reverse=True)
+        m1, c1 = novos[0]
+        h1 = time.strftime("%d/%m %H:%M", time.localtime(t_sec(c1["t"])))
+        extra = f" ({len(novos)} velas 1h na janela)" if len(novos) > 1 else ""
+        dedup(state, alertas, "mov1h", m1, f"BTC {m1:+.2f}% na vela de 1h das {h1} "
+              f"(O {c1['o']:,.0f} -> C {c1['c']:,.0f}){extra}")
+        for _, c in novos:
+            vistos.add(c["t"])
+        state["vela_mov1h"] = c1["t"]
+        state["velas_mov1h"] = [t for t in vistos if t_sec(t) >= int(time.time()) - LOOKBACK_MAX]
+    v15 = kraken_ohlc("XBTUSD", 15) or kraken_ohlc("XBTUSDT", 15) or []
+    vistos15 = set(state.get("velas_mov15m") or [])
+    novos15 = []
+    for c in v15:
+        ts = int(c[0])
+        if ts < desde or ts in vistos15:
+            continue
+        m15 = (float(c[4]) / float(c[1]) - 1) * 100
+        if abs(m15) >= MOV_1H_PCT:
+            novos15.append((m15, ts, float(c[1]), float(c[4])))
+    if novos15:
+        novos15.sort(key=lambda x: abs(x[0]), reverse=True)
+        m15, ts, o15, c15 = novos15[0]
+        h15 = time.strftime("%d/%m %H:%M", time.gmtime(ts))
+        dedup(state, alertas, "mov15m", m15, f"BTC {m15:+.2f}% na vela de 15m Kraken {h15} UTC "
+              f"(O {o15:,.0f} -> C {c15:,.0f})")
+        state["velas_mov15m"] = [t for t in (vistos15 | {x[1] for x in novos15})
+                                 if t >= int(time.time()) - LOOKBACK_MAX]
     if ratio >= ATR_RATIO:
         dedup(state, alertas, "atr", ratio, f"BTC volatilidade alta: ATR(3) 1h = {ratio:.2f}x a media de 24h "
               f"({atr3:,.0f} vs {atr24:,.0f} USD)")
@@ -284,6 +365,22 @@ def checar_24h(c, state, alertas):
     if abs(chg) >= MOV_24H_PCT:
         lado = "sobe" if chg > 0 else "cai"
         dedup(state, alertas, "mov24h", chg, f"BTC {lado} {chg:+.2f}% em 24h ({fonte})")
+    else:
+        # cron atrasado: o 24h atual ja pode ter esfriado, mas o topo/fundo tocou o limite
+        desde = int(time.time()) - 24 * 3600
+        hi, lo, n, iv = extrema_desde("XBTUSD", desde)
+        ref = None
+        if c and c.get("velas"):
+            ant = [x for x in c["velas"] if t_sec(x["t"]) <= desde]
+            if ant:
+                ref = ant[-1]["c"]
+        if ref and hi and lo:
+            up, dn = (hi / ref - 1) * 100, (lo / ref - 1) * 100
+            print(f"  Janela 24h Kraken {iv}m: max {hi:,.0f} ({up:+.2f}%) / min {lo:,.0f} ({dn:+.2f}%) vs fechamento 24h")
+            if up >= MOV_24H_PCT or dn <= -MOV_24H_PCT:
+                lado, val = ("sobe", up) if up >= MOV_24H_PCT and up >= abs(dn) else ("cai", dn)
+                dedup(state, alertas, "mov24h", val,
+                      f"BTC {lado} {val:+.2f}% no extrema 24h Kraken (agora {chg:+.2f}% {fonte})")
 
 
 def main():
@@ -304,6 +401,7 @@ def main():
     print("== (4) Movimento 24h ==")
     checar_24h(c, state, alertas)
 
+    state["ultimo_run"] = int(time.time())
     if json.dumps(state, sort_keys=True) != antes:
         with open(STATE, "w") as f:
             json.dump(state, f, indent=1, sort_keys=True)
@@ -317,4 +415,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print(f"ERRO (nao e alerta): {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)
